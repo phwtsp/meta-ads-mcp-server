@@ -7,25 +7,39 @@ from datetime import datetime, timedelta
 
 
 # --- CONFIGURAÇÃO DE CLIENTES ---
-# Pega o caminho absoluto da pasta onde este script (server.py) está
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CLIENTS_FILE = os.path.join(BASE_DIR, 'clients.json')
+# Prioridade: env var CLIENTS_JSON > arquivo clients.json
+CLIENTS_JSON_ENV = os.getenv("CLIENTS_JSON")
 
-try:
-    with open(CLIENTS_FILE, 'r', encoding='utf-8') as f:
-        CLIENTS = json.load(f)
-except FileNotFoundError:
-    # Se der erro, mostra onde ele tentou procurar (ajuda no debug)
-    raise FileNotFoundError(f"Arquivo não encontrado no caminho: {CLIENTS_FILE}")
-except json.JSONDecodeError:
-    print(f"Erro: O arquivo {CLIENTS_FILE} não é um JSON válido. Iniciando com lista vazia.")
-    CLIENTS = {}
+if CLIENTS_JSON_ENV:
+    # Deploy (Render, Railway, etc.) — carrega do env var
+    try:
+        CLIENTS = json.loads(CLIENTS_JSON_ENV)
+        print(f"✅ Clientes carregados do env var ({len(CLIENTS)} contas)")
+    except json.JSONDecodeError:
+        print("⚠️ Erro: CLIENTS_JSON não é um JSON válido. Iniciando com lista vazia.")
+        CLIENTS = {}
+else:
+    # Local — carrega do arquivo
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    CLIENTS_FILE = os.path.join(BASE_DIR, 'clients.json')
+    try:
+        with open(CLIENTS_FILE, 'r', encoding='utf-8') as f:
+            CLIENTS = json.load(f)
+        print(f"✅ Clientes carregados do arquivo ({len(CLIENTS)} contas)")
+    except FileNotFoundError:
+        print(f"⚠️ Arquivo não encontrado: {CLIENTS_FILE}. Iniciando com lista vazia.")
+        CLIENTS = {}
+    except json.JSONDecodeError:
+        print(f"⚠️ Erro: {CLIENTS_FILE} não é um JSON válido. Iniciando com lista vazia.")
+        CLIENTS = {}
 
 ACCESS_TOKEN = os.getenv("META_ACCESS_TOKEN") 
 BASE_URL = "https://graph.facebook.com/v21.0"
 TIMEOUT = 30  # Timeout padrão para requisições em segundos
 
-mcp = FastMCP("Meta Ads Advanced")
+# Configura host/port para deploy (Render injeta PORT automaticamente)
+SERVER_PORT = int(os.getenv("PORT", 8000))
+mcp = FastMCP("Meta Ads Advanced", host="0.0.0.0", port=SERVER_PORT)
 
 # Otimização: Sessão global para reutilizar conexões TCP (Connection Pooling)
 session = requests.Session()
@@ -712,4 +726,9 @@ def meta_get_trend_chart(object_id: str, metric: str = "spend", days: int = 15) 
     return out
 
 if __name__ == "__main__":
-    mcp.run()
+    # Se PORT está definido (Render/Cloud), usa SSE. Senão, usa stdio (local).
+    if os.getenv("PORT"):
+        print(f"🚀 Iniciando MCP via SSE na porta {SERVER_PORT}...")
+        mcp.run(transport="sse")
+    else:
+        mcp.run()  # stdio para uso local
