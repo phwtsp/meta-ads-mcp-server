@@ -726,9 +726,61 @@ def meta_get_trend_chart(object_id: str, metric: str = "spend", days: int = 15) 
     return out
 
 if __name__ == "__main__":
-    # Se PORT está definido (Render/Cloud), usa SSE. Senão, usa stdio (local).
+    # Se PORT está definido (Render/Cloud), usa SSE com auth. Senão, usa stdio (local).
     if os.getenv("PORT"):
+        import uvicorn
+        from starlette.applications import Starlette
+        from starlette.routing import Route, Mount
+        from starlette.responses import JSONResponse
+        from mcp.server.sse import SseServerTransport
+
+        MCP_API_KEY = os.getenv("MCP_API_KEY", "").strip()
+        sse = SseServerTransport("/messages/")
+
+        async def handle_sse(request):
+            async with sse.connect_sse(
+                request.scope, request.receive, request._send
+            ) as (read_stream, write_stream):
+                await mcp._mcp_server.run(
+                    read_stream, write_stream,
+                    mcp._mcp_server.create_initialization_options()
+                )
+
+        async def health(request):
+            return JSONResponse({"status": "ok", "server": "Meta Ads MCP"})
+
+        starlette_app = Starlette(
+            routes=[
+                Route("/health", endpoint=health),
+                Route("/sse", endpoint=handle_sse),
+                Mount("/messages/", app=sse.handle_post_message),
+            ]
+        )
+
+        # Middleware de autenticação Bearer token (ASGI puro — compatível com SSE)
+        if MCP_API_KEY:
+            inner_app = starlette_app
+
+            async def authenticated_app(scope, receive, send):
+                if scope["type"] == "http":
+                    # /health liberado sem auth (para health checks do Render)
+                    path = scope.get("path", "")
+                    if path != "/health":
+                        headers = dict(scope.get("headers", []))
+                        auth_header = headers.get(b"authorization", b"").decode()
+                        if not auth_header.startswith("Bearer ") or auth_header[7:] != MCP_API_KEY:
+                            resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
+                            await resp(scope, receive, send)
+                            return
+                await inner_app(scope, receive, send)
+
+            app = authenticated_app
+            print("🔒 Autenticação Bearer token ativada")
+        else:
+            app = starlette_app
+            print("⚠️ ATENÇÃO: MCP_API_KEY não definida — servidor sem autenticação!")
+
         print(f"🚀 Iniciando MCP via SSE na porta {SERVER_PORT}...")
-        mcp.run(transport="sse")
+        uvicorn.run(app, host="0.0.0.0", port=SERVER_PORT)
     else:
         mcp.run()  # stdio para uso local
