@@ -729,25 +729,31 @@ if __name__ == "__main__":
     # Se PORT está definido (Render/Cloud), usa SSE com auth. Senão, usa stdio (local).
     if os.getenv("PORT"):
         import uvicorn
+        import sys
         from starlette.applications import Starlette
         from starlette.routing import Route, Mount
         from starlette.responses import JSONResponse
         from mcp.server.sse import SseServerTransport
 
+        print(f"🔧 PORT={SERVER_PORT} detectado — modo SSE (deploy)", flush=True)
+
         MCP_API_KEY = os.getenv("MCP_API_KEY", "").strip()
         sse = SseServerTransport("/messages/")
 
         async def handle_sse(request):
-            async with sse.connect_sse(
-                request.scope, request.receive, request._send
-            ) as (read_stream, write_stream):
-                await mcp._mcp_server.run(
-                    read_stream, write_stream,
-                    mcp._mcp_server.create_initialization_options()
-                )
+            try:
+                async with sse.connect_sse(
+                    request.scope, request.receive, request._send
+                ) as (read_stream, write_stream):
+                    await mcp._mcp_server.run(
+                        read_stream, write_stream,
+                        mcp._mcp_server.create_initialization_options()
+                    )
+            except Exception as e:
+                print(f"❌ Erro no SSE handler: {e}", flush=True)
 
         async def health(request):
-            return JSONResponse({"status": "ok", "server": "Meta Ads MCP"})
+            return JSONResponse({"status": "ok", "server": "Meta Ads MCP", "clients": len(CLIENTS)})
 
         starlette_app = Starlette(
             routes=[
@@ -762,25 +768,38 @@ if __name__ == "__main__":
             inner_app = starlette_app
 
             async def authenticated_app(scope, receive, send):
-                if scope["type"] == "http":
-                    # /health liberado sem auth (para health checks do Render)
-                    path = scope.get("path", "")
-                    if path != "/health":
-                        headers = dict(scope.get("headers", []))
-                        auth_header = headers.get(b"authorization", b"").decode()
-                        if not auth_header.startswith("Bearer ") or auth_header[7:] != MCP_API_KEY:
-                            resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
-                            await resp(scope, receive, send)
-                            return
+                # Lifespan e websocket passam sem auth
+                if scope["type"] not in ("http",):
+                    await inner_app(scope, receive, send)
+                    return
+                # /health liberado sem auth (para health checks do Render)
+                path = scope.get("path", "")
+                if path == "/health":
+                    await inner_app(scope, receive, send)
+                    return
+                # Verifica Bearer token
+                headers = dict(scope.get("headers", []))
+                auth_header = headers.get(b"authorization", b"").decode()
+                if not auth_header.startswith("Bearer ") or auth_header[7:] != MCP_API_KEY:
+                    resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
+                    await resp(scope, receive, send)
+                    return
                 await inner_app(scope, receive, send)
 
             app = authenticated_app
-            print("🔒 Autenticação Bearer token ativada")
+            print("🔒 Autenticação Bearer token ativada", flush=True)
         else:
             app = starlette_app
-            print("⚠️ ATENÇÃO: MCP_API_KEY não definida — servidor sem autenticação!")
+            print("⚠️ ATENÇÃO: MCP_API_KEY não definida — servidor sem autenticação!", flush=True)
 
-        print(f"🚀 Iniciando MCP via SSE na porta {SERVER_PORT}...")
-        uvicorn.run(app, host="0.0.0.0", port=SERVER_PORT)
+        print(f"🚀 Iniciando MCP via SSE na porta {SERVER_PORT}...", flush=True)
+        sys.stdout.flush()
+        uvicorn.run(
+            app,
+            host="0.0.0.0",
+            port=SERVER_PORT,
+            log_level="info",
+            timeout_keep_alive=120,
+        )
     else:
         mcp.run()  # stdio para uso local
