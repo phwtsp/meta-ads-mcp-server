@@ -47,16 +47,19 @@ Também é possível usar `CLIENTS_JSON` como variável de ambiente com o mesmo 
 
 ## Execução
 
-Modo local via stdio:
+## Segurança (Public Hosting)
+
+Se você hospedar este servidor publicamente (ex: no Render), é altamente recomendável definir a variável de ambiente `MCP_API_KEY`.
+
+- **No Servidor (Render):** Adicione a variável `MCP_API_KEY` com um valor secreto de sua preferência.
+- **No Cliente (Ex: Claude Desktop):** Adicione o header de autorização na configuração do servidor remoto.
+
+### Modo HTTP para deploy (Render)
+
+Quando `PORT` estiver definido, o servidor usa SSE (Server-Sent Events).
 
 ```bash
-python3 server.py
-```
-
-Modo HTTP para deploy:
-
-```bash
-PORT=8000 python3 server.py
+PORT=8000 MCP_API_KEY=seu_segredo_aqui python3 server.py
 ```
 
 Quando `PORT` estiver definido, o servidor usa `streamable-http`, que é o caminho mais alinhado com o SDK MCP atual para produção.

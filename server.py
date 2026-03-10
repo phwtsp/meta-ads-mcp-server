@@ -12,6 +12,10 @@ from mcp.server.fastmcp import FastMCP
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+# Starlette imports for Security Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
+
 
 BASE_DIR = Path(__file__).resolve().parent
 BASE_URL = "https://graph.facebook.com/v21.0"
@@ -28,6 +32,7 @@ VALID_DATE_PRESETS = {
 VALID_LEVELS = {"campaign", "adset", "ad"}
 VALID_TREND_METRICS = {"spend", "roas", "cpa", "ctr", "cpc", "clicks", "impressions"}
 PRIORITY_ACTIONS = {"purchase", "lead", "link_click", "video_view", "post_engagement"}
+MCP_API_KEY = os.getenv("MCP_API_KEY")
 
 
 def load_dotenv_file() -> None:
@@ -324,6 +329,43 @@ mcp = FastMCP(
     json_response=True,
     stateless_http=bool(os.getenv("PORT")),
 )
+
+
+class ApiKeyMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        # Ignore health checks or root
+        if request.url.path in ["/", "/health"]:
+            return await call_next(request)
+
+        if not MCP_API_KEY:
+            return await call_next(request)
+
+        # Check for X-API-Key or Authorization: Bearer <key>
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            provided_key = auth_header[7:].strip()
+        else:
+            provided_key = request.headers.get("X-API-Key", "").strip()
+
+        if provided_key != MCP_API_KEY:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "unauthorized",
+                        "message": "API Key inválida ou ausente.",
+                        "details": {"hint": "Configure a variável de ambiente MCP_API_KEY no servidor."},
+                    },
+                },
+                status_code=401,
+            )
+
+        return await call_next(request)
+
+
+# Inject middleware if in HTTP mode (stateless_http)
+if bool(os.getenv("PORT")):
+    mcp.app.add_middleware(ApiKeyMiddleware)
 
 
 def execute_tool(fn):
