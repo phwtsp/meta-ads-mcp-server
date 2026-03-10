@@ -1,159 +1,136 @@
-# 🚀 Meta Ads MCP Server
+# Meta Ads MCP Server
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://python.org)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![MCP Ready](https://img.shields.io/badge/MCP-Ready-green)](https://modelcontextprotocol.io)
-[![Meta Marketing API](https://img.shields.io/badge/Meta-Marketing%20API-blue)](https://developers.facebook.com/docs/marketing-apis)
+Servidor MCP em Python para expor dados da Meta Marketing API para clientes compatíveis com MCP.
 
-> **AI-Powered Facebook Ads Integration for Claude, Cursor, and MCP Clients.**
+## O que mudou
 
-## 📖 Overview
+Esta versão do servidor foi ajustada para execução mais confiável:
 
-The **Meta Ads MCP Server** is a robust Python implementation of the **Model Context Protocol (MCP)**, designed to bridge valid **AI Agents** and LLMs directly with the **Meta (Facebook) Marketing API**.
+- carrega `.env` automaticamente na raiz do projeto
+- falha no boot se `META_ACCESS_TOKEN` não estiver configurado
+- retorna JSON estruturado em todas as tools
+- valida `date_preset`, `level` e `metric` antes de chamar a Meta API
+- remove erros silenciosos e devolve erros acionáveis para o cliente MCP
+- usa `streamable-http` quando `PORT` está definido
 
-This tool enables AI assistants (like **Claude Desktop**, **Cursor AI**, and **Windsurf**) to autonomously:
-*   📊 **Retrieve real-time analytics** (Spend, ROAS, CTR, CPA).
-*   🏗️ **Analyze campaign structures** (Campaigns, Ad Sets, Ads).
-*   🎨 **Inspect ad creatives** (Images, Copy, Calls to Action).
-*   📉 **Visualize performance trends** with ASCII charts.
-*   � **Audit audience demographics** and platform placement.
+## Requisitos
 
-Perfect for **Marketing Automation**, **Ad Ops**, and **Data Analysis** workflows directly within your AI chat interface.
+- Python 3.10+
+- token da Meta com permissões compatíveis, como `ads_read` e `read_insights`
 
----
-
-## 📑 Table of Contents
-
-*   [Features](#-features)
-*   [Installation](#-installation)
-*   [Configuration](#-configuration)
-*   [Usage with MCP Clients](#-usage-with-mcp-clients)
-*   [Tools Available](#-tools-available)
-*   [Troubleshooting](#-troubleshooting)
-*   [License](#-license)
-
----
-
-## 🚀 Features
-
-Empower your workflow with a comprehensive suite of ad management tools:
-
-*   **Multi-Client Support**: Seamlessly switch between multiple ad accounts (`meta_list_clients`).
-*   **Deep Drill-Down**: Navigate from account level down to specific ads (`meta_get_structure`).
-*   **Advanced Analytics**: customized reports with daily breakdowns, specific metrics, and image previews (`meta_get_analytics`).
-*   **Creative Intelligence**: Extract and analyze ad copy, headlines, and visual assets (`meta_get_ad_creative_details`).
-*   **Financial Health**: Monitor account balances, spend caps, and payment statuses (`meta_get_account_balance`).
-*   **Performance Comparison**: Side-by-side metric comparison for A/B testing analysis (`meta_compare_performance`).
-*   **Trend Visualization**: Generate instant ASCII charts for metrics like ROAS and Spend (`meta_get_trend_chart`).
-
-## 🛠️ Installation
-
-### Prerequisites
-
-*   **Python 3.10** or higher.
-*   **Meta System User Token** or Developer Token with `ads_read` and `read_insights` permissions.
-*   **Git** installed.
-
-### Step-by-Step Guide
-
-1.  **Clone the Repository**
-    ```bash
-    git clone https://github.com/phwtsp/mcp-meta-ads.git
-    cd mcp-meta-ads
-    ```
-
-2.  **Set Up Virtual Environment**
-    It is best practice to use a virtual environment to manage dependencies.
-    ```bash
-    python -m venv venv
-    source venv/bin/activate  # Windows: venv\Scripts\activate
-    ```
-
-3.  **Install Dependencies**
-    ```bash
-    pip install -r requirements.txt
-    ```
-
-## ⚙️ Configuration
-
-### 1. Environment Variables (.env)
-Create a `.env` file in the root directory to store your sensitive **Meta Access Token**.
+## Instalação
 
 ```bash
-# .env file
-META_ACCESS_TOKEN=your_secret_access_token_here_eaaxxx
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-### 2. Client Mapping (clients.json)
-Create a `clients.json` file to map easy-to-remember names to your Ad Account IDs. This allows you to ask "How is *Client A* doing?" instead of memorizing IDs.
+## Configuração
+
+Crie um arquivo `.env` na raiz:
+
+```bash
+META_ACCESS_TOKEN=EAAB...
+```
+
+Opcionalmente, crie `clients.json` para apelidos de contas:
 
 ```json
 {
-    "My Brand": "act_123456789",
-    "Agency Client X": "act_987654321"
+  "Minha Marca": "act_123456789",
+  "Cliente Agencia X": "act_987654321"
 }
 ```
 
-## 🔌 Usage with MCP Clients
+Também é possível usar `CLIENTS_JSON` como variável de ambiente com o mesmo conteúdo em JSON.
 
-Integrate this server with any MCP-compliant application.
+## Execução
 
-### Claude Desktop / Cursor Configuration
+Modo local via stdio:
 
-Add the following to your `mcp.json` or MCP settings file.
+```bash
+python3 server.py
+```
 
-**Important:** Use **absolute paths** for both the Python executable (inside your venv) and the `server.py` script.
+Modo HTTP para deploy:
+
+```bash
+PORT=8000 python3 server.py
+```
+
+Quando `PORT` estiver definido, o servidor usa `streamable-http`, que é o caminho mais alinhado com o SDK MCP atual para produção.
+
+## Exemplo de configuração MCP
 
 ```json
 {
   "mcpServers": {
     "meta-ads": {
-      "command": "/Users/username/path/to/mcp-meta-ads/venv/bin/python",
-      "args": [
-        "/Users/username/path/to/mcp-meta-ads/server.py"
-      ],
+      "command": "/ABSOLUTE/PATH/.venv/bin/python",
+      "args": ["/ABSOLUTE/PATH/server.py"],
       "env": {
-        "META_ACCESS_TOKEN": "your_actual_token_here_if_not_using_dotenv"
+        "META_ACCESS_TOKEN": "EAAB..."
       }
     }
   }
 }
 ```
 
-## 🧰 Tools Available
+## Tools disponíveis
 
-Here is a quick reference of the tools this server provides to the AI:
+| Tool | Função |
+| --- | --- |
+| `meta_list_clients` | Lista os clientes configurados |
+| `meta_get_structure` | Lista campanhas ou detalha adsets/ads de uma campanha |
+| `meta_get_analytics` | Retorna insights estruturados para conta, campanha, adset ou ad |
+| `meta_get_ad_creative_details` | Retorna dados do criativo de um anúncio |
+| `meta_get_account_balance` | Retorna saldo, gasto e spend cap da conta |
+| `meta_get_demographics` | Retorna breakdown por idade/gênero e plataforma |
+| `meta_compare_performance` | Compara múltiplos IDs |
+| `meta_get_trend_chart` | Retorna série temporal e gráfico ASCII |
 
-| Tool Name | Description | Key Arguments |
-| :--- | :--- | :--- |
-| `meta_list_clients` | List all configured accounts. | None |
-| `meta_get_structure` | View Campaigns, AdSets, or Ads tree. | `account_identifier`, `campaign_id` |
-| `meta_get_analytics` | Get detailed performance metrics. | `object_id`, `date_preset`, `level` |
-| `meta_get_ad_creative` | Fetch ad copy, headline & image. | `ad_id` |
-| `meta_get_demographics` | Age, Gender & Platform breakdown. | `object_id` |
-| `meta_compare_performance`| Compare multiple items side-by-side.| `ids_str` |
-| `meta_get_trend_chart` | ASCII line chart for metrics. | `object_id`, `metric` |
+## Formato de resposta
 
-## ❓ Troubleshooting
+Todas as tools retornam JSON com este envelope:
 
-**Q: "Error: Account not found"**
-*   **A**: Ensure the account ID in `clients.json` starts with `act_` and that your Access Token has permissions for that specific ad account.
+```json
+{
+  "ok": true,
+  "data": {}
+}
+```
 
-**Q: No data returned for insights**
-*   **A**: Check the `date_preset`. New accounts might not have data for "last_7d". Try setting `date_preset="maximum"`.
+Em caso de erro:
 
-**Q: Connection Refused / 500 Error**
-*   **A**: Verify your internet connection and that the Meta API is not down. Check if your Access Token has expired.
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "invalid_params",
+    "message": "date_preset inválido.",
+    "details": {}
+  }
+}
+```
 
-## 🛡️ Security Note
+## Problemas comuns
 
-*   **Never commit** your `.env` or `clients.json` files to GitHub.
-*   The included `.gitignore` is pre-configured to prevent accidental leaks of these files.
+`META_ACCESS_TOKEN não definido`
 
-## 📄 License
+- configure a variável de ambiente ou o arquivo `.env`
 
-This project is licensed under the **MIT License**. See the [LICENSE](LICENSE) file for details.
+`ModuleNotFoundError: No module named 'mcp'`
 
----
+- ative o ambiente virtual correto
+- rode `pip install -r requirements.txt`
 
-*Built with ❤️ for the AI Agentic Era.*
+`account_ambiguous`
+
+- use o nome exato do cliente em `clients.json` ou o `act_ID`
+
+`meta_api_error`
+
+- valide permissões do token
+- confirme se o ID informado pertence à conta/token corretos
+- confira limites e rate limits da API da Meta

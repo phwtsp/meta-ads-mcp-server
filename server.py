@@ -1,159 +1,164 @@
-from mcp.server.fastmcp import FastMCP
-import requests
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import os
 import json
+import os
+import time
 from datetime import datetime, timedelta
+from functools import wraps
+import inspect
+from pathlib import Path
+from typing import Any
+
+import requests
+from mcp.server.fastmcp import FastMCP
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 
-# --- CONFIGURAÇÃO DE CLIENTES ---
-# Prioridade: env var CLIENTS_JSON > arquivo clients.json
-CLIENTS_JSON_ENV = os.getenv("CLIENTS_JSON")
-
-if CLIENTS_JSON_ENV:
-    # Deploy (Render, Railway, etc.) — carrega do env var
-    try:
-        CLIENTS = json.loads(CLIENTS_JSON_ENV)
-        print(f"✅ Clientes carregados do env var ({len(CLIENTS)} contas)")
-    except json.JSONDecodeError:
-        print("⚠️ Erro: CLIENTS_JSON não é um JSON válido. Iniciando com lista vazia.")
-        CLIENTS = {}
-else:
-    # Local — carrega do arquivo
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-    CLIENTS_FILE = os.path.join(BASE_DIR, 'clients.json')
-    try:
-        with open(CLIENTS_FILE, 'r', encoding='utf-8') as f:
-            CLIENTS = json.load(f)
-        print(f"✅ Clientes carregados do arquivo ({len(CLIENTS)} contas)")
-    except FileNotFoundError:
-        print(f"⚠️ Arquivo não encontrado: {CLIENTS_FILE}. Iniciando com lista vazia.")
-        CLIENTS = {}
-    except json.JSONDecodeError:
-        print(f"⚠️ Erro: {CLIENTS_FILE} não é um JSON válido. Iniciando com lista vazia.")
-        CLIENTS = {}
-
-ACCESS_TOKEN = os.getenv("META_ACCESS_TOKEN") 
+BASE_DIR = Path(__file__).resolve().parent
 BASE_URL = "https://graph.facebook.com/v21.0"
-TIMEOUT = 30  # Timeout padrão para requisições em segundos
+TIMEOUT = int(os.getenv("META_API_TIMEOUT", "30"))
+SERVER_PORT = int(os.getenv("PORT", "8000"))
+VALID_DATE_PRESETS = {
+    "today",
+    "yesterday",
+    "this_month",
+    "last_7d",
+    "last_30d",
+    "maximum",
+}
+VALID_LEVELS = {"campaign", "adset", "ad"}
+VALID_TREND_METRICS = {"spend", "roas", "cpa", "ctr", "cpc", "clicks", "impressions"}
+PRIORITY_ACTIONS = {"purchase", "lead", "link_click", "video_view", "post_engagement"}
 
-# Configura host/port para deploy (Render injeta PORT automaticamente)
-SERVER_PORT = int(os.getenv("PORT", 8000))
-mcp = FastMCP("Meta Ads Advanced", host="0.0.0.0", port=SERVER_PORT)
 
-# Otimização: Sessão global para reutilizar conexões TCP (Connection Pooling)
-session = requests.Session()
-session.headers.update({
-    "Authorization": f"Bearer {ACCESS_TOKEN}",
-    "Content-Type": "application/json"
-})
+def load_dotenv_file() -> None:
+    env_path = BASE_DIR / ".env"
+    if not env_path.exists():
+        return
+
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("'").strip('"')
+        os.environ.setdefault(key, value)
 
 
+load_dotenv_file()
 
-def fetch_all_pages(url: str, params: dict = None) -> list:
-    """
-    Helper para buscar todas as páginas de resultados (paginação automática).
-    """
-    all_data = []
-    current_url = url
-    current_params = params
-    
-    while current_url:
+
+def load_clients() -> dict[str, str]:
+    clients_json_env = os.getenv("CLIENTS_JSON")
+    if clients_json_env:
         try:
-            resp = session.get(current_url, params=current_params, timeout=TIMEOUT)
-            if resp.status_code != 200:
-                # Se houver erro, retornamos o que já coletamos
-                break
-                
-            data_json = resp.json()
-            items = data_json.get("data", [])
-            if not items:
-                break
-                
-            all_data.extend(items)
-            
-            # Próxima página
-            current_url = data_json.get("paging", {}).get("next")
-            current_params = None # O link 'next' já tem os parâmetros codificados
-            
-        except Exception:
-            break
-            
-    return all_data
+            data = json.loads(clients_json_env)
+            if isinstance(data, dict):
+                return {str(name): str(account_id) for name, account_id in data.items()}
+        except json.JSONDecodeError:
+            return {}
+        return {}
 
-def resolve_account_id(account_identifier: str) -> str:
-    if account_identifier.startswith("act_"):
-        return account_identifier
-    for name, acc_id in CLIENTS.items():
-        if name.lower() in account_identifier.lower():
-            return acc_id
-    return None
+    clients_path = BASE_DIR / "clients.json"
+    if not clients_path.exists():
+        return {}
 
-def format_currency(value):
     try:
-        return f"{float(value):.2f}"
-    except:
-        return "0.00"
+        data = json.loads(clients_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
 
-def parse_actions(actions_list):
-    """
-    Transforma a lista complexa de ações do Facebook em string legível.
-    Ex: De [{'action_type': 'purchase', 'value': 5}] para 'purchase: 5'
-    """
-    if not actions_list:
-        return "Nenhuma conversão"
-    
-    summary = []
-    # Ações prioritárias para destacar (adicione as que importam para você)
-    priority = ['purchase', 'lead', 'link_click', 'video_view', 'post_engagement']
-    
-    # Dicionário para acesso rápido
-    acts = {item['action_type']: item['value'] for item in actions_list}
-    
-    # Retorna formatado
-    results = []
-    for k, v in acts.items():
-        if k in priority or 'purchase' in k: # Pega purchase e variantes
-            results.append(f"{k}: {v}")
-            
-    return " | ".join(results) if results else "Outras ações (sem prioridade)"
+    if not isinstance(data, dict):
+        return {}
 
-def parse_fb_date(date_str: str) -> tuple[str, datetime]:
-    """
-    Normaliza datas do Facebook para texto formatado e objeto datetime.
-    Aceita "YYYY-MM-DD" ou ISO 8601 "YYYY-MM-DDTHH:MM..."
-    Retorna: (str_formatada_BR, objeto_datetime)
-    """
+    return {str(name): str(account_id) for name, account_id in data.items()}
+
+
+CLIENTS = load_clients()
+
+
+class GraphApiError(Exception):
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "meta_api_error",
+        status_code: int | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+        self.details = details or {}
+
+
+def error_response(code: str, message: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {"ok": False, "error": {"code": code, "message": message, "details": details or {}}}
+
+
+def success_response(data: dict[str, Any], warnings: list[str] | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"ok": True, "data": data}
+    if warnings:
+        payload["warnings"] = warnings
+    return payload
+
+
+def parse_float(value: Any) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def parse_int(value: Any) -> int:
+    try:
+        return int(float(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def parse_fb_date(date_str: str | None) -> dict[str, Any]:
     if not date_str:
-        return "", None
-    try:
-        dt = datetime.fromisoformat(date_str) if 'T' in date_str else datetime.strptime(date_str[:10], "%Y-%m-%d")
-        return dt.strftime("%d/%m/%Y"), dt
-    except ValueError:
-        return date_str[:10], None
+        return {"raw": None, "display": None, "date": None}
 
-def calculate_metrics(data_row: dict) -> dict:
-    """
-    Calcula métricas derivadas (ROAS, CPA) a partir de uma linha de dados da API.
-    Retorna dicionário com os valores calculados.
-    """
-    spend = float(data_row.get('spend', 0))
-    
-    # Receita (Purchase Value)
+    try:
+        parsed = datetime.fromisoformat(date_str) if "T" in date_str else datetime.strptime(date_str[:10], "%Y-%m-%d")
+    except ValueError:
+        return {"raw": date_str, "display": date_str[:10], "date": None}
+
+    return {
+        "raw": date_str,
+        "display": parsed.strftime("%d/%m/%Y"),
+        "date": parsed.date().isoformat(),
+    }
+
+
+def summarize_actions(actions_list: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not actions_list:
+        return []
+
+    summarized: list[dict[str, Any]] = []
+    for item in actions_list:
+        action_type = str(item.get("action_type", "")).strip()
+        if not action_type:
+            continue
+        if action_type in PRIORITY_ACTIONS or "purchase" in action_type:
+            summarized.append({"action_type": action_type, "value": parse_float(item.get("value"))})
+    return summarized
+
+
+def calculate_metrics(data_row: dict[str, Any]) -> dict[str, float]:
+    spend = parse_float(data_row.get("spend"))
+
     purchase_value = 0.0
-    vals = data_row.get('action_values', [])
-    if vals:
-        for item in vals:
-            if item.get('action_type') == 'purchase':
-                purchase_value += float(item.get('value', 0))
-    
-    # Compras (Purchase Count)
-    purchase_count = 0
-    acts = data_row.get('actions', [])
-    if acts:
-        for item in acts:
-            if item.get('action_type') == 'purchase':
-                purchase_count += float(item.get('value', 0))
+    for item in data_row.get("action_values", []) or []:
+        if item.get("action_type") == "purchase":
+            purchase_value += parse_float(item.get("value"))
+
+    purchase_count = 0.0
+    for item in data_row.get("actions", []) or []:
+        if item.get("action_type") == "purchase":
+            purchase_count += parse_float(item.get("value"))
 
     roas = (purchase_value / spend) if spend > 0 else 0.0
     cpa = (spend / purchase_count) if purchase_count > 0 else 0.0
@@ -163,643 +168,742 @@ def calculate_metrics(data_row: dict) -> dict:
         "purchase_value": purchase_value,
         "purchase_count": purchase_count,
         "roas": roas,
-        "cpa": cpa
+        "cpa": cpa,
     }
 
-# --- FERRAMENTAS ---
 
-@mcp.tool()
-def meta_list_clients() -> str:
-    """Lista clientes configurados."""
-    if not CLIENTS: return "Nenhum cliente."
-    return "\n".join([f"- {name}: {aid}" for name, aid in CLIENTS.items()])
+def resolve_account_id(account_identifier: str) -> str | None:
+    normalized = account_identifier.strip()
+    if not normalized:
+        return None
+    if normalized.startswith("act_"):
+        return normalized
 
-@mcp.tool()
-def meta_get_structure(account_identifier: str, campaign_id: str = None) -> str:
-    """
-    Navegação Hierárquica (Drill-down).
-    1. Se der apenas a conta: Lista Campanhas.
-    2. Se der o ID da campanha: Lista Conjuntos (AdSets) e Anúncios (Ads) dentro dela.
-    Use isso para descobrir os IDs antes de pedir métricas.
-    """
-    acc_id = resolve_account_id(account_identifier)
-    if not acc_id: return "Conta não encontrada."
+    lowered = normalized.casefold()
 
-    if not campaign_id:
-        # Nível 1: Listar Campanhas
-        url = f"{BASE_URL}/{acc_id}/campaigns"
-        # Adicionados campos de orçamento e datas
-        params = {
-            "fields": "name,status,objective,daily_budget,lifetime_budget,spend_cap,buying_type,start_time,stop_time",
-            "limit": 50
+    exact_matches = [acc_id for name, acc_id in CLIENTS.items() if name.casefold() == lowered]
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+    if len(exact_matches) > 1:
+        raise GraphApiError(
+            "Mais de uma conta corresponde exatamente ao identificador informado.",
+            code="account_ambiguous",
+            details={"account_identifier": account_identifier},
+        )
+
+    partial_matches = [acc_id for name, acc_id in CLIENTS.items() if lowered in name.casefold()]
+    if len(partial_matches) == 1:
+        return partial_matches[0]
+    if len(partial_matches) > 1:
+        raise GraphApiError(
+            "O identificador da conta é ambíguo. Use o nome exato ou o act_ID.",
+            code="account_ambiguous",
+            details={"account_identifier": account_identifier, "matches": partial_matches},
+        )
+
+    return None
+
+
+def validate_date_preset(date_preset: str) -> str:
+    if date_preset not in VALID_DATE_PRESETS:
+        raise GraphApiError(
+            "date_preset inválido.",
+            code="invalid_params",
+            details={"allowed": sorted(VALID_DATE_PRESETS), "received": date_preset},
+        )
+    return date_preset
+
+
+def validate_level(level: str | None) -> str | None:
+    if level is None:
+        return None
+    if level not in VALID_LEVELS:
+        raise GraphApiError(
+            "level inválido.",
+            code="invalid_params",
+            details={"allowed": sorted(VALID_LEVELS), "received": level},
+        )
+    return level
+
+
+def validate_metric(metric: str) -> str:
+    if metric not in VALID_TREND_METRICS:
+        raise GraphApiError(
+            "metric inválida.",
+            code="invalid_params",
+            details={"allowed": sorted(VALID_TREND_METRICS), "received": metric},
+        )
+    return metric
+
+
+class MetaApiClient:
+    def __init__(self, access_token: str | None) -> None:
+        self.access_token = (access_token or "").strip()
+        self.session = requests.Session()
+        retry = Retry(
+            total=3,
+            connect=3,
+            read=3,
+            backoff_factor=0.5,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["GET"],
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry, pool_connections=10, pool_maxsize=10)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
+        if self.access_token:
+            self.session.headers.update({"Authorization": f"Bearer {self.access_token}"})
+
+    def ensure_configured(self) -> None:
+        if not self.access_token:
+            raise GraphApiError(
+                "META_ACCESS_TOKEN não definido. Configure a variável de ambiente ou o arquivo .env.",
+                code="auth_missing",
+            )
+
+    def get_json(self, path_or_url: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.ensure_configured()
+        url = path_or_url if path_or_url.startswith("http") else f"{BASE_URL}/{path_or_url.lstrip('/')}"
+
+        try:
+            response = self.session.get(url, params=params, timeout=TIMEOUT)
+        except requests.RequestException as exc:
+            raise GraphApiError(
+                "Falha de conexão com a Meta Marketing API.",
+                code="network_error",
+                details={"reason": str(exc)},
+            ) from exc
+
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+
+        if response.status_code >= 400:
+            error_info = payload.get("error", {})
+            message = error_info.get("message") or response.text or "Erro desconhecido na Meta API."
+            raise GraphApiError(
+                message,
+                code="meta_api_error",
+                status_code=response.status_code,
+                details={
+                    "type": error_info.get("type"),
+                    "code": error_info.get("code"),
+                    "error_subcode": error_info.get("error_subcode"),
+                    "fbtrace_id": error_info.get("fbtrace_id"),
+                },
+            )
+
+        return payload
+
+    def get_all_pages(self, path_or_url: str, *, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        all_rows: list[dict[str, Any]] = []
+        current_target = path_or_url
+        current_params = params
+
+        while current_target:
+            payload = self.get_json(current_target, params=current_params)
+            rows = payload.get("data", []) or []
+            if not rows:
+                break
+            all_rows.extend(rows)
+            current_target = payload.get("paging", {}).get("next")
+            current_params = None
+            if current_target:
+                time.sleep(0.05)
+
+        return all_rows
+
+
+api = MetaApiClient(os.getenv("META_ACCESS_TOKEN"))
+mcp = FastMCP(
+    "Meta Ads Advanced",
+    host="0.0.0.0",
+    port=SERVER_PORT,
+    json_response=True,
+    stateless_http=bool(os.getenv("PORT")),
+)
+
+
+def execute_tool(fn):
+    signature = inspect.signature(fn)
+
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except GraphApiError as exc:
+            details = dict(exc.details)
+            if exc.status_code is not None:
+                details["status_code"] = exc.status_code
+            return error_response(exc.code, str(exc), details)
+        except Exception as exc:  # pragma: no cover
+            return error_response("internal_error", "Erro interno inesperado.", {"reason": str(exc)})
+
+    wrapper.__signature__ = signature
+    return wrapper
+
+
+def compute_date_range(date_preset: str, days_ago: int | None) -> dict[str, Any]:
+    if days_ago is not None:
+        if days_ago <= 0:
+            raise GraphApiError(
+                "days_ago deve ser maior que zero.",
+                code="invalid_params",
+                details={"received": days_ago},
+            )
+        today = datetime.now().date()
+        since = today - timedelta(days=days_ago)
+        return {
+            "label": f"last_{days_ago}d",
+            "time_range": {"since": since.isoformat(), "until": today.isoformat()},
         }
 
-        
-        # Paginação automática
-        data = fetch_all_pages(url, params)
-        
-        txt = f"Campanhas na conta {acc_id}:\n"
-        for c in data:
-            # Tratamento de orçamento
-            b_parts = []
-            if c.get("daily_budget"): b_parts.append(f"Diário: R${int(c['daily_budget'])/100:.2f}")
-            if c.get("lifetime_budget"): b_parts.append(f"Total: R${int(c['lifetime_budget'])/100:.2f}")
-            if c.get("spend_cap"): b_parts.append(f"Cap: R${int(c['spend_cap'])/100:.2f}")
-            
-            budget_info = " | ".join(b_parts) if b_parts else "N/A (Verificar CBO ou Sem Limite)"
-            
-            # Parse e Formatação de Datas (Programação)
-            start_fmt, s_dt = parse_fb_date(c.get("start_time", ""))
-            stop_fmt, e_dt = parse_fb_date(c.get("stop_time", ""))
-            
-            schedule_txt = "N/A"
-            if start_fmt:
-                if stop_fmt:
-                    days = (e_dt - s_dt).days if (s_dt and e_dt) else "?"
-                    schedule_txt = f"{start_fmt} - {stop_fmt} ({days} dias)"
-                else:
-                    schedule_txt = f"{start_fmt} - Contínuo"
-            
-            txt += (f"ID: {c['id']} | [{c['status']}] {c['name']}\n"
-                    f"   💰 {budget_info} | � Programação: {schedule_txt} | 🎯 {c['objective']}\n"
-                    f"   ------------------------------------------------\n")
-        return txt
-    else:
-        # Nível 2: Listar AdSets e Ads dentro da Campanha
-        # Otimização: Paralelismo para buscar AdSets e Ads simultaneamente
-        
-        def fetch_adsets():
-            url_sets = f"{BASE_URL}/{campaign_id}/adsets"
-            params_sets = {
-                "fields": "name,status,billing_event,daily_budget,lifetime_budget,start_time,end_time,adset_schedule"
-            }
-            return fetch_all_pages(url_sets, params_sets)
+    validate_date_preset(date_preset)
+    return {"label": date_preset, "date_preset": date_preset}
 
-        def fetch_ads():
-            url_ads = f"{BASE_URL}/{campaign_id}/ads"
-            params_ads = {"fields": "name,status,adset_id"}
-            return fetch_all_pages(url_ads, params_ads)
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            future_sets = executor.submit(fetch_adsets)
-            future_ads = executor.submit(fetch_ads)
-            adsets = future_sets.result()
-            ads = future_ads.result()
-        
-        txt = f"Estrutura da Campanha {campaign_id}:\n\n--- CONJUNTOS DE ANÚNCIOS (ADSETS) ---\n"
-        for ads_item in adsets:
-            # Orçamento
-            b_parts = []
-            if ads_item.get("daily_budget"): b_parts.append(f"Diário: R${int(ads_item['daily_budget'])/100:.2f}")
-            if ads_item.get("lifetime_budget"): b_parts.append(f"Total: R${int(ads_item['lifetime_budget'])/100:.2f}")
-            
-            budget_info = " | ".join(b_parts) if b_parts else "Definido na Campanha (CBO) ou N/A"
-                
-            # Parse e Formatação de Datas (Programação)
-            start_fmt, s_dt = parse_fb_date(ads_item.get("start_time", ""))
-            end_fmt, e_dt = parse_fb_date(ads_item.get("end_time", ""))
-            
-            schedule_txt = "N/A"
-            if start_fmt:
-                if end_fmt:
-                    days = (e_dt - s_dt).days if (s_dt and e_dt) else "?"
-                    schedule_txt = f"{start_fmt} - {end_fmt} ({days} dias)"
-                else:
-                    schedule_txt = f"{start_fmt} - Contínuo"
-            
-            txt += (f"ID: {ads_item['id']} | {ads_item['name']} ({ads_item['status']})\n"
-                    f"   💰 {budget_info} | � Programação: {schedule_txt}\n")
-            
-        txt += "\n--- ANÚNCIOS (ADS) ---\n"
-        for ad in ads:
-            txt += f"ID: {ad['id']} | {ad['name']} (Status: {ad['status']})\n"
-            
-        return txt
+def normalize_money(amount_minor_units: Any) -> float:
+    return parse_int(amount_minor_units) / 100.0
+
+
+def summarize_campaign(campaign: dict[str, Any]) -> dict[str, Any]:
+    start = parse_fb_date(campaign.get("start_time"))
+    stop = parse_fb_date(campaign.get("stop_time"))
+
+    duration_days = None
+    if start["date"] and stop["date"]:
+        duration_days = (
+            datetime.fromisoformat(stop["date"]).date() - datetime.fromisoformat(start["date"]).date()
+        ).days
+
+    return {
+        "id": campaign.get("id"),
+        "name": campaign.get("name"),
+        "status": campaign.get("status"),
+        "objective": campaign.get("objective"),
+        "buying_type": campaign.get("buying_type"),
+        "budget": {
+            "daily": normalize_money(campaign.get("daily_budget")),
+            "lifetime": normalize_money(campaign.get("lifetime_budget")),
+            "spend_cap": normalize_money(campaign.get("spend_cap")),
+        },
+        "schedule": {
+            "start": start,
+            "stop": stop,
+            "duration_days": duration_days,
+        },
+    }
+
+
+def summarize_adset(adset: dict[str, Any]) -> dict[str, Any]:
+    start = parse_fb_date(adset.get("start_time"))
+    end = parse_fb_date(adset.get("end_time"))
+
+    duration_days = None
+    if start["date"] and end["date"]:
+        duration_days = (
+            datetime.fromisoformat(end["date"]).date() - datetime.fromisoformat(start["date"]).date()
+        ).days
+
+    return {
+        "id": adset.get("id"),
+        "name": adset.get("name"),
+        "status": adset.get("status"),
+        "billing_event": adset.get("billing_event"),
+        "budget": {
+            "daily": normalize_money(adset.get("daily_budget")),
+            "lifetime": normalize_money(adset.get("lifetime_budget")),
+        },
+        "schedule": {
+            "start": start,
+            "stop": end,
+            "duration_days": duration_days,
+        },
+    }
+
+
+def summarize_insight_row(row: dict[str, Any], image_url: str | None = None) -> dict[str, Any]:
+    metrics = calculate_metrics(row)
+    return {
+        "date_start": row.get("date_start"),
+        "date_stop": row.get("date_stop"),
+        "name": row.get("ad_name") or row.get("adset_name") or row.get("campaign_name") or "Geral",
+        "campaign_name": row.get("campaign_name"),
+        "adset_name": row.get("adset_name"),
+        "ad_name": row.get("ad_name"),
+        "ad_id": row.get("ad_id"),
+        "metrics": {
+            **metrics,
+            "impressions": parse_int(row.get("impressions")),
+            "reach": parse_int(row.get("reach")),
+            "clicks": parse_int(row.get("clicks")),
+            "frequency": parse_float(row.get("frequency")),
+            "ctr": parse_float(row.get("ctr")),
+            "cpc": parse_float(row.get("cpc")),
+            "cpm": parse_float(row.get("cpm")),
+        },
+        "actions": summarize_actions(row.get("actions")),
+        "cost_per_action_type": summarize_actions(row.get("cost_per_action_type")),
+        "image_url": image_url,
+    }
+
+
+def fetch_ad_images(ad_ids: list[str]) -> tuple[dict[str, str], list[str]]:
+    images: dict[str, str] = {}
+    warnings: list[str] = []
+    if not ad_ids:
+        return images, warnings
+
+    chunk_size = 50
+    for index in range(0, len(ad_ids), chunk_size):
+        chunk = ad_ids[index : index + chunk_size]
+        payload = api.get_json(
+            "",
+            params={"ids": ",".join(chunk), "fields": "creative{thumbnail_url,image_url}"},
+        )
+        for ad_id, ad_info in payload.items():
+            creative = ad_info.get("creative", {})
+            image_url = creative.get("thumbnail_url") or creative.get("image_url")
+            if image_url:
+                images[ad_id] = image_url
+        missing = [ad_id for ad_id in chunk if ad_id not in images]
+        if missing:
+            warnings.append(f"Imagem não encontrada para {len(missing)} anúncios no lote {index // chunk_size + 1}.")
+
+    return images, warnings
+
+
+def build_trend_chart(points: list[dict[str, Any]], metric: str, days: int) -> str:
+    values = [parse_float(point["value"]) for point in points]
+    if not values:
+        return "Sem dados para gerar gráfico."
+
+    max_value = max(values) or 1
+    min_value = min(values)
+    width = 30
+    lines = [f"Grafico de {metric.upper()} (ultimos {days} dias)", f"Min: {min_value:.2f} | Max: {max_value:.2f}", ""]
+
+    for point in points:
+        value = parse_float(point["value"])
+        filled = int((value / max_value) * width) if max_value else 0
+        lines.append(f"{point['date']} | {'#' * filled:<{width}} {value:.2f}")
+
+    return "\n".join(lines)
+
 
 @mcp.tool()
+@execute_tool
+def meta_list_clients() -> dict[str, Any]:
+    """Lista clientes configurados."""
+    clients = [{"name": name, "account_id": account_id} for name, account_id in sorted(CLIENTS.items())]
+    return success_response({"count": len(clients), "clients": clients})
+
+
+@mcp.tool()
+@execute_tool
+def meta_get_structure(account_identifier: str, campaign_id: str | None = None) -> dict[str, Any]:
+    """
+    Navegação hierárquica da conta.
+    Se campaign_id for informado, retorna adsets e ads da campanha.
+    Caso contrário, retorna as campanhas da conta.
+    """
+    account_id = resolve_account_id(account_identifier)
+    if not account_id:
+        return error_response(
+            "account_not_found",
+            "Conta não encontrada.",
+            {"account_identifier": account_identifier},
+        )
+
+    if not campaign_id:
+        campaigns = api.get_all_pages(
+            f"{account_id}/campaigns",
+            params={
+                "fields": "id,name,status,objective,buying_type,daily_budget,lifetime_budget,spend_cap,start_time,stop_time",
+                "limit": 50,
+            },
+        )
+        return success_response(
+            {
+                "account_id": account_id,
+                "campaign_count": len(campaigns),
+                "campaigns": [summarize_campaign(campaign) for campaign in campaigns],
+            }
+        )
+
+    adsets = api.get_all_pages(
+        f"{campaign_id}/adsets",
+        params={"fields": "id,name,status,billing_event,daily_budget,lifetime_budget,start_time,end_time", "limit": 100},
+    )
+    ads = api.get_all_pages(f"{campaign_id}/ads", params={"fields": "id,name,status,adset_id", "limit": 100})
+
+    return success_response(
+        {
+            "account_id": account_id,
+            "campaign_id": campaign_id,
+            "adset_count": len(adsets),
+            "ad_count": len(ads),
+            "adsets": [summarize_adset(adset) for adset in adsets],
+            "ads": [
+                {
+                    "id": ad.get("id"),
+                    "name": ad.get("name"),
+                    "status": ad.get("status"),
+                    "adset_id": ad.get("adset_id"),
+                }
+                for ad in ads
+            ],
+        }
+    )
+
+
+@mcp.tool()
+@execute_tool
 def meta_get_analytics(
-    object_id: str, 
-    date_preset: str = "maximum", 
-    days_ago: int = None, 
-    level: str = None, 
-    breakdown_by_time: bool = False
-) -> str:
+    object_id: str,
+    date_preset: str = "maximum",
+    days_ago: int | None = None,
+    level: str | None = None,
+    breakdown_by_time: bool = False,
+) -> dict[str, Any]:
     """
-    A ferramenta principal de análise.
-    Args:
-        object_id: ID de Conta, Campanha, AdSet ou Ad.
-        date_preset: 'today', 'yesterday', 'this_month', 'last_7d', 'last_30d', 'maximum'.
-        days_ago: Se informado, ignora date_preset e pega os últimos X dias (ex: 15).
-        level: Nível de agregação ('campaign', 'adset', 'ad'). Se vazio, agrega pelo objeto.
-        breakdown_by_time: Se True, traz dados dia a dia.
+    Retorna métricas analíticas para conta, campanha, adset ou anúncio.
     """
-    url = f"{BASE_URL}/{object_id}/insights"
-    
-    # 1. LISTA DE CAMPOS ATUALIZADA
-    fields = [
-        "campaign_name", "adset_name", "ad_name", "ad_id",
-        "spend", "impressions", "clicks", "cpc", "cpm", "ctr", "frequency", "reach",
-        "actions",          # Resultados brutos
-        "action_values",    # Valor monetário
-        "cost_per_action_type" # Custo por resultado
-    ]
-    
-    params = {
-        "fields": ",".join(fields),
-        "limit": 100
+    level = validate_level(level)
+    date_filter = compute_date_range(date_preset, days_ago)
+
+    params: dict[str, Any] = {
+        "fields": ",".join(
+            [
+                "campaign_name",
+                "adset_name",
+                "ad_name",
+                "ad_id",
+                "date_start",
+                "date_stop",
+                "spend",
+                "impressions",
+                "clicks",
+                "cpc",
+                "cpm",
+                "ctr",
+                "frequency",
+                "reach",
+                "actions",
+                "action_values",
+                "cost_per_action_type",
+            ]
+        ),
+        "limit": 100,
     }
 
     if level:
         params["level"] = level
-
-    if days_ago:
-        today = datetime.now()
-        start_date = today - timedelta(days=days_ago) # Pega X dias atrás
-        
-        # Define intervalo customizado (inclusive dia atual)
-        since_str = start_date.strftime("%Y-%m-%d")
-        until_str = today.strftime("%Y-%m-%d")
-        
-        params["time_range"] = json.dumps({"since": since_str, "until": until_str})
+    if "time_range" in date_filter:
+        params["time_range"] = json.dumps(date_filter["time_range"])
     else:
-        params["date_preset"] = date_preset
-    
+        params["date_preset"] = date_filter["date_preset"]
     if breakdown_by_time:
         params["time_increment"] = "1"
-        
-    # Paginação automática
-    data = fetch_all_pages(url, params)
 
-    if not data:
-        return "Sem dados para este período/ID."
-
-    # --- NOVO: BUSCA DE IMAGENS (Se for nível 'ad') ---
-    ad_images = {}
-    if level == 'ad':
-        # Coleta IDs únicos de ads
-        ad_ids = list(set([row.get('ad_id') for row in data if row.get('ad_id')]))
-        
-        # Função auxiliar para buscar lote
-        def fetch_img_batch(chunk_ids):
-            ids_str = ",".join(chunk_ids)
-            url_imgs = f"{BASE_URL}/"
-            params_imgs = {
-                "ids": ids_str,
-                "fields": "creative{thumbnail_url,image_url}"
+    rows = api.get_all_pages(f"{object_id}/insights", params=params)
+    if not rows:
+        return success_response(
+            {
+                "object_id": object_id,
+                "level": level,
+                "breakdown_by_time": breakdown_by_time,
+                "date_filter": date_filter,
+                "row_count": 0,
+                "rows": [],
+                "summary": {},
             }
-            try:
-                r = session.get(url_imgs, params=params_imgs, timeout=TIMEOUT)
-                return r.json() if r.status_code == 200 else {}
-            except:
-                return {}
-
-        # Otimização: Busca paralela de lotes de imagens
-        chunk_size = 50
-        chunks = [ad_ids[i:i + chunk_size] for i in range(0, len(ad_ids), chunk_size)]
-        
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            future_to_chunk = {executor.submit(fetch_img_batch, chunk): chunk for chunk in chunks}
-            for future in as_completed(future_to_chunk):
-                imgs_data = future.result()
-                if imgs_data:
-                    for aid, ainfo in imgs_data.items():
-                        cre = ainfo.get('creative', {})
-                        img_link = cre.get('thumbnail_url') or cre.get('image_url') or "Sem imagem"
-                        ad_images[aid] = img_link
-
-    output = f"Relatório Analítico para ID {object_id} ({date_preset}):\n"
-    
-    for row in data:
-        date_ref = row.get('date_start', 'Total')
-        prefix = f"📅 {date_ref}" if breakdown_by_time else "📊 Total"
-            
-        # Extração de dados básicos
-        # Data e Métricas
-        metrics = calculate_metrics(row)
-        spend = metrics["spend"]
-        roas = metrics["roas"]
-        purchase_value = metrics["purchase_value"]
-        
-        ctr = row.get('ctr', '0')
-        cpc = row.get('cpc', '0')
-        cpm = row.get('cpm', '0')
-        reach = row.get('reach', '0')
-        freq = row.get('frequency', '0')
-        impressions = row.get('impressions', '0')
-        clicks = row.get('clicks', '0')
-        
-        # Formatação das ações
-        actions_str = parse_actions(row.get('actions', []))
-        
-        # CPA (Cost Per Result) - Simplificado para principais
-        cpa_str = parse_actions(row.get('cost_per_action_type', []))
-        
-        # Identificação do nome
-        name_ref = row.get('ad_name') or row.get('adset_name') or row.get('campaign_name') or "Geral"
-        
-        # Inserção da Imagem (se houver)
-        img_line = ""
-        if level == 'ad':
-            aid = row.get('ad_id')
-            img_url = ad_images.get(aid)
-            if img_url:
-                img_line = f"  🖼️ Imagem: {img_url}\n"
-        
-        output += (
-            f"{prefix} | {name_ref}\n"
-            f"  💰 Gasto: R$ {spend:.2f} | ROAS: {roas:.2f}x | Receita: R$ {purchase_value:.2f}\n"
-            f"  👁️ Impressões: {impressions} | Alcance: {reach} | Freq: {freq}\n"
-            f"  🖱️ Cliques: {clicks} | CPC: R$ {cpc} | CPM: R$ {cpm} | CTR: {ctr}%\n"
-            f"{img_line}"
-            f"  🎯 Resultados: {actions_str}\n"
-            f"  💸 Custo p/ Resultado: {cpa_str}\n"
-            f"  ------------------------------------------------\n"
         )
-        
-    return output
+
+    image_map: dict[str, str] = {}
+    warnings: list[str] = []
+    if level == "ad":
+        ad_ids = sorted({row.get("ad_id") for row in rows if row.get("ad_id")})
+        image_map, warnings = fetch_ad_images(ad_ids)
+
+    normalized_rows = [summarize_insight_row(row, image_map.get(row.get("ad_id"))) for row in rows]
+    totals = {
+        "spend": round(sum(item["metrics"]["spend"] for item in normalized_rows), 2),
+        "purchase_value": round(sum(item["metrics"]["purchase_value"] for item in normalized_rows), 2),
+        "purchase_count": round(sum(item["metrics"]["purchase_count"] for item in normalized_rows), 2),
+        "clicks": sum(item["metrics"]["clicks"] for item in normalized_rows),
+        "impressions": sum(item["metrics"]["impressions"] for item in normalized_rows),
+    }
+    totals["roas"] = round((totals["purchase_value"] / totals["spend"]) if totals["spend"] else 0.0, 4)
+    totals["cpa"] = round((totals["spend"] / totals["purchase_count"]) if totals["purchase_count"] else 0.0, 4)
+
+    return success_response(
+        {
+            "object_id": object_id,
+            "level": level,
+            "breakdown_by_time": breakdown_by_time,
+            "date_filter": date_filter,
+            "row_count": len(normalized_rows),
+            "summary": totals,
+            "rows": normalized_rows,
+        },
+        warnings=warnings,
+    )
+
 
 @mcp.tool()
-def meta_get_ad_creative_details(ad_id: str) -> str:
+@execute_tool
+def meta_get_ad_creative_details(ad_id: str) -> dict[str, Any]:
     """
-    Analisa o CRIATIVO de um anúncio específico.
-    Traz Imagem, Título, Texto e Link.
+    Busca detalhes do criativo de um anúncio.
     """
-    # Passo 1: Pegar o ID do Creative a partir do ID do Ad
-    url_ad = f"{BASE_URL}/{ad_id}"
-    params_ad = {"fields": "creative"}
-    resp_ad = session.get(url_ad, params=params_ad, timeout=TIMEOUT)
-    creative_id = resp_ad.json().get("creative", {}).get("id")
-    
+    ad_payload = api.get_json(f"{ad_id}", params={"fields": "creative"})
+    creative_id = ad_payload.get("creative", {}).get("id")
     if not creative_id:
-        return "Não foi possível encontrar o criativo deste anúncio."
-        
-    # Passo 2: Pegar os detalhes do Creative
-    url_cre = f"{BASE_URL}/{creative_id}"
-    # Campos comuns de criativos (imagem, corpo, titulo, call to action)
-    fields = "name,title,body,image_url,thumbnail_url,call_to_action_type,object_story_spec"
-    
-    resp_cre = session.get(url_cre, params={"fields": fields}, timeout=TIMEOUT)
-    data = resp_cre.json()
-    
-    # Tratamento para posts existentes (Dark posts) vs Ads criados direto
-    title = data.get('title') or "N/A (Post Existente?)"
-    body = data.get('body') or "N/A"
-    img = data.get('image_url') or data.get('thumbnail_url') or "N/A"
-    
-    # Tenta extrair dados se for um post vinculado (object_story_spec)
-    if 'object_story_spec' in data:
-        link_data = data['object_story_spec'].get('link_data', {})
-        if not title or title == "N/A": title = link_data.get('name')
-        if not body or body == "N/A": body = link_data.get('message')
-        if not img or img == "N/A": img = link_data.get('picture')
+        return error_response(
+            "creative_not_found",
+            "Não foi possível encontrar o criativo deste anúncio.",
+            {"ad_id": ad_id},
+        )
 
-    return (
-        f"🎨 Detalhes do Criativo (ID: {creative_id}):\n"
-        f"📌 Título: {title}\n"
-        f"📝 Texto (Body): {body}\n"
-        f"🖼️ Imagem/Thumb: {img}\n"
-        f"👉 CTA: {data.get('call_to_action_type', 'N/A')}\n"
+    creative_payload = api.get_json(
+        f"{creative_id}",
+        params={"fields": "name,title,body,image_url,thumbnail_url,call_to_action_type,object_story_spec"},
+    )
+    object_story_spec = creative_payload.get("object_story_spec", {}) or {}
+    link_data = object_story_spec.get("link_data", {}) or {}
+
+    title = creative_payload.get("title") or link_data.get("name")
+    body = creative_payload.get("body") or link_data.get("message")
+    image_url = creative_payload.get("image_url") or creative_payload.get("thumbnail_url") or link_data.get("picture")
+
+    return success_response(
+        {
+            "ad_id": ad_id,
+            "creative_id": creative_id,
+            "name": creative_payload.get("name"),
+            "title": title,
+            "body": body,
+            "image_url": image_url,
+            "cta": creative_payload.get("call_to_action_type"),
+            "object_story_spec": object_story_spec,
+        }
     )
 
-@mcp.tool()
-def meta_get_account_balance(account_identifier: str) -> str:
-    """
-    Obtém o saldo (balance), limite de gastos e total gasto da conta.
-    Útil para saber se a conta está com saldo devedor ou pré-pago acabando.
-    """
-    # 1. Resolve o ID usando a função simples do seu código
-    acc_id = resolve_account_id(account_identifier)
-    if not acc_id:
-        return f"Cliente '{account_identifier}' não encontrado."
 
-    # 2. Busca dados diretos da conta (Endpoint da conta, não insights)
-    url = f"{BASE_URL}/{acc_id}"
-    
-    params = {
-        "fields": "name,balance,currency,amount_spent,spend_cap,account_status,min_daily_budget"
-    }
-    
-    # 3. Usa o requests direto com seus headers globais
-    response = session.get(url, params=params, timeout=TIMEOUT)
-    
-    if response.status_code != 200:
-        return f"Erro ao buscar saldo: {response.text}"
-        
-    data = response.json()
-    
-    # --- Lógica de Formatação (Mantida igual) ---
-    currency = data.get("currency", "BRL")
-    
-    # O Facebook retorna em centavos, dividimos por 100
-    raw_balance = int(data.get("balance", 0))
-    balance_real = raw_balance / 100.0
-    
-    raw_spent = int(data.get("amount_spent", 0))
-    spent_real = raw_spent / 100.0
-    
-    # Mapeamento de Status
+@mcp.tool()
+@execute_tool
+def meta_get_account_balance(account_identifier: str) -> dict[str, Any]:
+    """
+    Obtém saldo, gasto e limite da conta de anúncios.
+    """
+    account_id = resolve_account_id(account_identifier)
+    if not account_id:
+        return error_response(
+            "account_not_found",
+            "Conta não encontrada.",
+            {"account_identifier": account_identifier},
+        )
+
+    payload = api.get_json(
+        f"{account_id}",
+        params={"fields": "name,balance,currency,amount_spent,spend_cap,account_status,min_daily_budget"},
+    )
+
     status_map = {
-        1: "🟢 Ativa", 
-        2: "🔴 Desativada", 
-        3: "🟠 Não Liquidada (Pagamento Pendente)", 
-        7: "⏳ Pendente de Revisão", 
-        8: "⏳ Pendente de Liquidação", 
-        9: "📅 Em Período de Graça"
+        1: "active",
+        2: "disabled",
+        3: "unsettled",
+        7: "pending_review",
+        8: "pending_settlement",
+        9: "grace_period",
     }
-    status_code = data.get("account_status")
-    status_txt = status_map.get(status_code, f"Status código {status_code}")
 
-    output = (
-        f"💳 Financeiro da Conta: {data.get('name')} ({acc_id})\n"
-        f"Status: {status_txt}\n"
-        f"-----------------------------------\n"
-        f"💰 Balance (A Pagar/Crédito): {currency} {balance_real:,.2f}\n"
-        f"📉 Total Gasto (Vitalício): {currency} {spent_real:,.2f}\n"
+    spend_cap = normalize_money(payload.get("spend_cap"))
+    amount_spent = normalize_money(payload.get("amount_spent"))
+
+    return success_response(
+        {
+            "account_id": account_id,
+            "name": payload.get("name"),
+            "currency": payload.get("currency", "BRL"),
+            "balance": normalize_money(payload.get("balance")),
+            "amount_spent": amount_spent,
+            "spend_cap": spend_cap,
+            "remaining_until_cap": round(spend_cap - amount_spent, 2) if spend_cap else None,
+            "account_status_code": payload.get("account_status"),
+            "account_status": status_map.get(payload.get("account_status"), "unknown"),
+            "min_daily_budget": normalize_money(payload.get("min_daily_budget")),
+        }
     )
-    
-    # Verifica Spend Cap (Limite da Conta)
-    if "spend_cap" in data and data["spend_cap"]:
-        cap_real = int(data["spend_cap"]) / 100.0
-        remaining = cap_real - spent_real
-        output += f"🚧 Limite da Conta (Cap): {currency} {cap_real:,.2f}\n"
-        output += f"⚠️ Restante antes de travar: {currency} {remaining:,.2f}\n"
-        
-    return output
+
 
 @mcp.tool()
-def meta_get_demographics(object_id: str, date_preset: str = "maximum") -> str:
+@execute_tool
+def meta_get_demographics(object_id: str, date_preset: str = "maximum") -> dict[str, Any]:
     """
-    Analisa o perfil do público (Idade, Gênero) e Plataforma/Posicionamento.
-    Use para descobrir: "Qual idade compra mais?" ou "Instagram vs Facebook".
+    Analisa desempenho por idade, gênero e plataforma.
     """
-    # 1. Breakdown demográfico (Idade + Gênero)
-    url = f"{BASE_URL}/{object_id}/insights"
-    params_demo = {
-        "fields": "spend,actions,action_values",
-        "breakdowns": "age,gender",
-        "date_preset": date_preset,
-        "limit": 100
-    }
-    
-    # 2. Breakdown de Plataforma
-    params_plat = {
-        "fields": "spend,actions,action_values",
-        "breakdowns": "publisher_platform", # facebook, instagram, audience_network
-        "date_preset": date_preset,
-        "limit": 100
-    }
-    
-    # Execução em parelelo
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        f_demo = executor.submit(session.get, url, params=params_demo, timeout=TIMEOUT)
-        f_plat = executor.submit(session.get, url, params=params_plat, timeout=TIMEOUT)
-        
-        data_demo = f_demo.result().json().get("data", [])
-        data_plat = f_plat.result().json().get("data", [])
+    validate_date_preset(date_preset)
 
-    # Processador de métricas simples
-    def process_rows(rows, key_generators):
-        results = []
-        for r in rows:
-            label = " | ".join([r.get(k, "N/A") for k in key_generators])
-            
-            metrics = calculate_metrics(r)
-            spend = metrics["spend"]
-            roas = metrics["roas"]
-            cpa = metrics["cpa"]
-            purch_count = metrics["purchase_count"]
-            
-            results.append((label, spend, roas, cpa, purch_count))
-        
-        # Ordena por Spend (Gasto) decrescente
-        return sorted(results, key=lambda x: x[1], reverse=True)
+    demographic_rows = api.get_all_pages(
+        f"{object_id}/insights",
+        params={
+            "fields": "spend,actions,action_values",
+            "breakdowns": "age,gender",
+            "date_preset": date_preset,
+            "limit": 100,
+        },
+    )
+    platform_rows = api.get_all_pages(
+        f"{object_id}/insights",
+        params={
+            "fields": "spend,actions,action_values",
+            "breakdowns": "publisher_platform",
+            "date_preset": date_preset,
+            "limit": 100,
+        },
+    )
 
-    rows_demo = process_rows(data_demo, ["age", "gender"])
-    rows_plat = process_rows(data_plat, ["publisher_platform"])
-    
-    # Formatação de saída
-    out = f"👥 Análise Demográfica & Plataforma (ID: {object_id})\n\n"
-    
-    out += "🆔 IDADE e GÊNERO (Top 10 por Gasto):\n"
-    out += f"{'Segmento':<20} | {'Gasto':<10} | {'ROAS':<6} | {'CPA':<8} | {'Compras'}\n"
-    out += "-" * 75 + "\n"
-    for item in rows_demo[:10]: # Top 10
-        out += f"{item[0]:<20} | R${item[1]:<8.0f} | {item[2]:<5.2f}x | R${item[3]:<6.0f} | {int(item[4])}\n"
-        
-    out += "\n📱 PLATAFORMAS:\n"
-    out += f"{'Plataforma':<20} | {'Gasto':<10} | {'ROAS':<6} | {'CPA':<8} | {'Compras'}\n"
-    out += "-" * 75 + "\n"
-    for item in rows_plat:
-        out += f"{item[0]:<20} | R${item[1]:<8.0f} | {item[2]:<5.2f}x | R${item[3]:<6.0f} | {int(item[4])}\n"
-        
-    return out
+    def serialize_breakdown(rows: list[dict[str, Any]], keys: list[str]) -> list[dict[str, Any]]:
+        serialized = []
+        for row in rows:
+            metrics = calculate_metrics(row)
+            serialized.append(
+                {
+                    "label": " | ".join(str(row.get(key, "N/A")) for key in keys),
+                    "dimensions": {key: row.get(key) for key in keys},
+                    "metrics": metrics,
+                }
+            )
+        serialized.sort(key=lambda item: item["metrics"]["spend"], reverse=True)
+        return serialized
+
+    return success_response(
+        {
+            "object_id": object_id,
+            "date_preset": date_preset,
+            "demographics": serialize_breakdown(demographic_rows, ["age", "gender"]),
+            "platforms": serialize_breakdown(platform_rows, ["publisher_platform"]),
+        }
+    )
+
 
 @mcp.tool()
-def meta_compare_performance(ids_str: str, date_preset: str = "maximum") -> str:
+@execute_tool
+def meta_compare_performance(ids_str: str, date_preset: str = "maximum") -> dict[str, Any]:
     """
-    Compara métricas de múltiplos IDs lado a lado.
-    Args:
-        ids_str: IDs separados por vírgula (ex: "123,456,789").
+    Compara performance de múltiplos IDs lado a lado.
     """
-    id_list = [x.strip() for x in ids_str.split(",") if x.strip()]
-    
-    def fetch_one(oid):
-        # Reutiliza get_analytics mas forçando level=None p/ pegar só o total
-        # Mas get_analytics retorna texto. Vamos chamar API direta p/ ter dados brutos.
-        url = f"{BASE_URL}/{oid}/insights"
-        fields = "campaign_name,adset_name,ad_name,spend,cpc,ctr,actions,action_values"
-        p = {"fields": fields, "date_preset": date_preset, "limit": 1}
-        return session.get(url, params=p, timeout=TIMEOUT).json()
+    validate_date_preset(date_preset)
+    object_ids = [item.strip() for item in ids_str.split(",") if item.strip()]
+    if not object_ids:
+        return error_response("invalid_params", "Informe ao menos um ID.", {"received": ids_str})
 
-    # Fetch paralelo
-    results = {}
-    with ThreadPoolExecutor(max_workers=5) as executor:
-        futures = {executor.submit(fetch_one, i): i for i in id_list}
-        for f in as_completed(futures):
-            oid = futures[f]
-            try:
-                data = f.result().get("data", [{}])[0]
-                results[oid] = data
-            except:
-                results[oid] = {}
-
-    # Monta Tabela Comparativa via Texto Formatado
-    # Cabeçalho
-    header = f"{'Nome/ID':<30} | {'Gasto':<12} | {'ROAS':<6} | {'CTR':<6} | {'CPA (Compra)'}"
-    out = "⚖️ Comparativo de Performance\n"
-    out += header + "\n" + "-" * len(header) + "\n"
-    
-    for oid in id_list:
-        d = results.get(oid, {})
-        if not d:
-            out += f"{oid:<30} | (Sem dados)\n"
+    comparisons = []
+    warnings: list[str] = []
+    for object_id in object_ids:
+        try:
+            rows = api.get_all_pages(
+                f"{object_id}/insights",
+                params={
+                    "fields": "campaign_name,adset_name,ad_name,spend,cpc,ctr,actions,action_values",
+                    "date_preset": date_preset,
+                    "limit": 1,
+                },
+            )
+        except GraphApiError as exc:
+            warnings.append(f"{object_id}: {exc}")
+            comparisons.append({"object_id": object_id, "available": False})
             continue
-            
-        name = d.get('ad_name') or d.get('adset_name') or d.get('campaign_name') or oid
-        name = d.get('ad_name') or d.get('adset_name') or d.get('campaign_name') or oid
-        ctr = float(d.get('ctr', 0))
-        
-        metrics = calculate_metrics(d)
-        spend = metrics["spend"]
-        roas = metrics["roas"]
-        cpa = metrics["cpa"]
-        
-        # Truncar nome se for longo
-        d_name = (name[:27] + "...") if len(name) > 30 else name
-        
-        out += f"{d_name:<30} | R${spend:<10.2f} | {roas:<5.2f}x | {ctr:<5.2f}% | R${cpa:<5.2f}\n"
 
-    return out
+        row = rows[0] if rows else {}
+        if not row:
+            comparisons.append({"object_id": object_id, "available": False})
+            continue
+
+        metrics = calculate_metrics(row)
+        comparisons.append(
+            {
+                "object_id": object_id,
+                "available": True,
+                "name": row.get("ad_name") or row.get("adset_name") or row.get("campaign_name") or object_id,
+                "metrics": {
+                    **metrics,
+                    "ctr": parse_float(row.get("ctr")),
+                    "cpc": parse_float(row.get("cpc")),
+                },
+            }
+        )
+
+    return success_response(
+        {
+            "date_preset": date_preset,
+            "count": len(comparisons),
+            "comparisons": comparisons,
+        },
+        warnings=warnings or None,
+    )
+
 
 @mcp.tool()
-def meta_get_trend_chart(object_id: str, metric: str = "spend", days: int = 15) -> str:
+@execute_tool
+def meta_get_trend_chart(object_id: str, metric: str = "spend", days: int = 15) -> dict[str, Any]:
     """
-    Gera um gráfico ASCII temporal de uma métrica específica.
-    Métricas suportadas: 'spend', 'roas', 'cpa', 'ctr', 'cpc', 'clicks', 'impressions'.
-    Args:
-        metric: A métrica a visualizar.
-        days: Quantos dias passados visualizar.
+    Gera uma série temporal e um gráfico ASCII simples.
     """
-    today = datetime.now()
-    since = (today - timedelta(days=days)).strftime("%Y-%m-%d")
-    until = today.strftime("%Y-%m-%d")
-    
-    url = f"{BASE_URL}/{object_id}/insights"
-    fields = "spend,actions,action_values,cpc,ctr,clicks,impressions"
-    params = {
-        "fields": fields,
-        "time_increment": "1",
-        "time_range": json.dumps({"since": since, "until": until}),
-        "limit": 100
-    }
-    
-    resp = session.get(url, params=params, timeout=TIMEOUT)
-    data = resp.json().get("data", [])
-    
-    if not data: return "Sem dados para gerar gráfico."
-    
-    # Extrair valores
-    chart_data = [] # (date_str, value)
-    
-    for row in data:
-        dt_str = row.get("date_start", "")[5:] # pega mm-dd
-        val = 0.0
-        
-        # Lógica de extração baseada na métrica
-        mets = calculate_metrics(row)
-        
+    metric = validate_metric(metric)
+    if days <= 0:
+        raise GraphApiError("days deve ser maior que zero.", code="invalid_params", details={"received": days})
+
+    today = datetime.now().date()
+    since = today - timedelta(days=days)
+    rows = api.get_all_pages(
+        f"{object_id}/insights",
+        params={
+            "fields": "date_start,spend,actions,action_values,cpc,ctr,clicks,impressions",
+            "time_increment": "1",
+            "time_range": json.dumps({"since": since.isoformat(), "until": today.isoformat()}),
+            "limit": 100,
+        },
+    )
+
+    points = []
+    for row in rows:
+        metrics = calculate_metrics(row)
         if metric == "spend":
-            val = mets["spend"]
+            value = metrics["spend"]
         elif metric == "roas":
-            val = mets["roas"]
+            value = metrics["roas"]
         elif metric == "cpa":
-            val = mets["cpa"]
-        elif metric in ["ctr", "cpc", "clicks", "impressions"]:
-            # Estes campos vêm diretos da API
-            try:
-                val = float(row.get(metric, 0))
-            except: 
-                val = 0.0
-                
-        chart_data.append((dt_str, val))
-        
-    # Gerador de ASCII Chart
-    # Normalizar para largura fixa (ex: 30 chars de barra)
-    if not chart_data: return "Dados vazios."
-    
-    values = [x[1] for x in chart_data]
-    max_val = max(values) if values else 1
-    if max_val == 0: max_val = 1
-    
-    bar_width = 30
-    
-    out = f"📈 Gráfico de {metric.upper()} (Últimos {days} dias)\n"
-    out += f"Mín: {min(values):.2f} | Máx: {max_val:.2f}\n\n"
-    
-    for dt, v in chart_data:
-        # Tamanho da barra proporcional
-        filled = int((v / max_val) * bar_width)
-        bar = "█" * filled
-        # Espaçamento
-        out += f"{dt} | {bar:<{bar_width}} {v:.2f}\n"
-        
-    return out
+            value = metrics["cpa"]
+        else:
+            value = parse_float(row.get(metric))
+        points.append({"date": row.get("date_start"), "value": round(value, 4)})
+
+    chart = build_trend_chart(points, metric, days)
+    return success_response(
+        {
+            "object_id": object_id,
+            "metric": metric,
+            "days": days,
+            "points": points,
+            "chart": chart,
+        }
+    )
+
+
+def validate_startup_configuration() -> None:
+    token = (os.getenv("META_ACCESS_TOKEN") or "").strip()
+    if not token:
+        raise SystemExit("META_ACCESS_TOKEN não definido. Configure a variável de ambiente ou o arquivo .env.")
+
 
 if __name__ == "__main__":
-    # Se PORT está definido (Render/Cloud), usa SSE com auth. Senão, usa stdio (local).
+    validate_startup_configuration()
     if os.getenv("PORT"):
-        import uvicorn
-        import sys
-        from starlette.applications import Starlette
-        from starlette.routing import Route, Mount
-        from starlette.responses import JSONResponse
-        from mcp.server.sse import SseServerTransport
-
-        print(f"🔧 PORT={SERVER_PORT} detectado — modo SSE (deploy)", flush=True)
-
-        MCP_API_KEY = os.getenv("MCP_API_KEY", "").strip()
-        sse = SseServerTransport("/messages/")
-
-        async def handle_sse(request):
-            try:
-                async with sse.connect_sse(
-                    request.scope, request.receive, request._send
-                ) as (read_stream, write_stream):
-                    await mcp._mcp_server.run(
-                        read_stream, write_stream,
-                        mcp._mcp_server.create_initialization_options()
-                    )
-            except Exception as e:
-                print(f"❌ Erro no SSE handler: {e}", flush=True)
-
-        async def health(request):
-            return JSONResponse({"status": "ok", "server": "Meta Ads MCP", "clients": len(CLIENTS)})
-
-        starlette_app = Starlette(
-            routes=[
-                Route("/health", endpoint=health),
-                Route("/sse", endpoint=handle_sse),
-                Mount("/messages/", app=sse.handle_post_message),
-            ]
-        )
-
-        # Middleware de autenticação Bearer token (ASGI puro — compatível com SSE)
-        if MCP_API_KEY:
-            inner_app = starlette_app
-
-            async def authenticated_app(scope, receive, send):
-                # Lifespan e websocket passam sem auth
-                if scope["type"] not in ("http",):
-                    await inner_app(scope, receive, send)
-                    return
-                # /health liberado sem auth (para health checks do Render)
-                path = scope.get("path", "")
-                if path == "/health":
-                    await inner_app(scope, receive, send)
-                    return
-                # Verifica Bearer token
-                headers = dict(scope.get("headers", []))
-                auth_header = headers.get(b"authorization", b"").decode()
-                if not auth_header.startswith("Bearer ") or auth_header[7:] != MCP_API_KEY:
-                    resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
-                    await resp(scope, receive, send)
-                    return
-                await inner_app(scope, receive, send)
-
-            app = authenticated_app
-            print("🔒 Autenticação Bearer token ativada", flush=True)
-        else:
-            app = starlette_app
-            print("⚠️ ATENÇÃO: MCP_API_KEY não definida — servidor sem autenticação!", flush=True)
-
-        print(f"🚀 Iniciando MCP via SSE na porta {SERVER_PORT}...", flush=True)
-        sys.stdout.flush()
-        uvicorn.run(
-            app,
-            host="0.0.0.0",
-            port=SERVER_PORT,
-            log_level="info",
-            timeout_keep_alive=120,
-        )
+        mcp.run(transport="streamable-http")
     else:
-        mcp.run()  # stdio para uso local
+        mcp.run()

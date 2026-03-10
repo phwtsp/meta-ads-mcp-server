@@ -1,5 +1,4 @@
-mcp
-requests
-uvicorn
-starlette
-sse-starlette
+mcp>=1.12.4,<2.0.0
+requests>=2.32.3,<3.0.0
+uvicorn>=0.34.0,<1.0.0
+starlette>=0.46.0,<1.0.0
