@@ -363,9 +363,27 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
-# Inject middleware if in HTTP mode (stateless_http)
-if bool(os.getenv("PORT")):
-    mcp.app.add_middleware(ApiKeyMiddleware)
+# Monkey-patch FastMCP to inject middleware when the Starlette app is created
+def patch_fastmcp_middleware(mcp_instance):
+    original_sse_app = mcp_instance.sse_app
+    original_streamable_http_app = mcp_instance.streamable_http_app
+
+    def patched_sse_app(*args, **kwargs):
+        app = original_sse_app(*args, **kwargs)
+        app.add_middleware(ApiKeyMiddleware)
+        return app
+
+    def patched_streamable_http_app(*args, **kwargs):
+        app = original_streamable_http_app(*args, **kwargs)
+        app.add_middleware(ApiKeyMiddleware)
+        return app
+
+    mcp_instance.sse_app = patched_sse_app
+    mcp_instance.streamable_http_app = patched_streamable_http_app
+
+
+if os.getenv("PORT"):
+    patch_fastmcp_middleware(mcp)
 
 
 def execute_tool(fn):
